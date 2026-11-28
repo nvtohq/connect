@@ -249,14 +249,32 @@ func machineSecretsOver(client *ssh.Client, dir, leaseID string) (machineSecrets
 
 var errNoMachine = errors.New("the machine did not accept this computer's key")
 
-// privateVolume is the encrypted APFS volume Connect makes in a lease's
-// machine for the renter's files and keys. Its passphrase exists only on
-// the renter's computer: whenever the machine is not running (the node went
-// offline and was shut down, was restarted, or its disk was copied) the
-// volume is locked and its contents are unreadable, the owner's included.
-// While the machine runs, the volume stays unlocked; an owner set on it
-// could reach it then, which the security page says plainly.
+// privateVolume is the name of the encrypted volume Connect makes in a
+// lease's machine for the renter's files and keys, mounted at
+// /Volumes/NVTO Private and shown as ~/Private. Its passphrase exists only
+// on the renter's computer: whenever the machine is not running (the node
+// went offline and was shut down, was restarted, or its disk was copied)
+// the volume is locked and its contents are unreadable, the owner's
+// included. While the machine runs, the volume stays unlocked; an owner set
+// on it could reach it then, which the security page says plainly.
+//
+// The volume lives in an encrypted disk image in the account's home
+// (privateImage), which nothing opens but Connect. Connect 0.1.13 and
+// earlier made an encrypted APFS volume on the machine's disk instead;
+// macOS mounts those by itself at startup, so after each restart the
+// machine's screen asked for the passphrase, which the renter does not know
+// and could have left in the account's login keychain, which is no secret
+// from the node's owner (automatic login keeps the account's password on
+// the machine's disk). /etc/fstab could once mark such a volume noauto; on
+// macOS 27 the system protects that file, even from root. A disk image is
+// not mounted at startup at all, so nothing asks. A volume made the old way
+// is moved into an image the next time Connect opens it (migratePrivate).
 const privateVolume = "NVTO Private"
+
+// privateImage is the disk image that holds the private volume, relative
+// to the account's home. It is a sparse bundle: it takes the room its files
+// take, not its size.
+const privateImage = ".nvto/private.sparsebundle"
 
 // privateLink is where the renter finds the volume in their home folder.
 const privateLink = "Private"
@@ -272,6 +290,23 @@ type apfsList struct {
 	} `json:"Containers"`
 }
 
+// oldVolume finds a private volume made the old way: in the container of
+// the machine's own disk (an attached image has a container of its own,
+// with a volume of the same name).
+func (l apfsList) oldVolume(boot string) (device string, locked bool) {
+	for _, c := range l.Containers {
+		if c.ContainerReference != boot {
+			continue
+		}
+		for _, v := range c.Volumes {
+			if v.Name == privateVolume {
+				return v.DeviceIdentifier, v.Locked
+			}
+		}
+	}
+	return "", false
+}
+
 func runOn(client *ssh.Client, command, input string) (string, error) {
 	session, err := client.NewSession()
 	if err != nil {
@@ -285,10 +320,48 @@ func runOn(client *ssh.Client, command, input string) (string, error) {
 	return string(out), err
 }
 
+// The image's commands. Each reads the passphrase as the first line of
+// standard input: it never goes on a command line.
+const (
+	// makeImage makes the image if there is none yet.
+	makeImage = `IFS= read -r p && img="$HOME/` + privateImage + `" && ` +
+		`{ [ -d "$img" ] || { /bin/mkdir -p -m 700 "$HOME/.nvto" && printf '%s' "$p" | ` +
+		`/usr/bin/hdiutil create -quiet -size 1t -type SPARSEBUNDLE -fs APFS -volname "` + privateVolume + `" -encryption AES-256 -stdinpass "$img"; }; }`
+	// attachImage opens the image at /Volumes/NVTO Private unless it is
+	// open already.
+	attachImage = `IFS= read -r p && img="$HOME/` + privateImage + `" && ` +
+		`{ /usr/bin/hdiutil info | /usr/bin/grep -qF "$img" || printf '%s' "$p" | /usr/bin/hdiutil attach -quiet -owners on -stdinpass "$img"; }`
+	// linkPrivate shows the volume as ~/Private.
+	linkPrivate = `[ -e "$HOME/` + privateLink + `" ] || /bin/ln -s "/Volumes/` + privateVolume + `" "$HOME/` + privateLink + `"`
+)
+
+// migratePrivate moves an old private volume (device, unlocked by now)
+// into the image: it opens the image away from /Volumes, where the old
+// volume is mounted, copies the old volume's files in, and only once all
+// of them are copied deletes the old volume. A copy that fails leaves the
+// old volume as it was, and the next connection tries again.
+const migratePrivate = `set -e
+IFS= read -r p
+dev="$1"
+img="$HOME/` + privateImage + `"
+old=$(/usr/sbin/diskutil info -plist "$dev" | /usr/bin/plutil -extract MountPoint raw -)
+[ -d "$old" ]
+new="$HOME/.nvto/private-new"
+/bin/mkdir -p "$new"
+/usr/bin/hdiutil detach -quiet "$new" >/dev/null 2>&1 || true
+trap '/usr/bin/hdiutil detach -quiet "$new" >/dev/null 2>&1; /bin/rmdir "$new" 2>/dev/null; true' EXIT
+printf '%s' "$p" | /usr/bin/hdiutil attach -quiet -owners on -nobrowse -mountpoint "$new" -stdinpass "$img"
+sudo -n /usr/bin/rsync -a --exclude=/.fseventsd --exclude=/.Spotlight-V100 --exclude=/.Trashes --exclude=/.TemporaryItems --exclude=/.DocumentRevisions-V100 "$old/" "$new/"
+/usr/bin/hdiutil detach -quiet "$new"
+trap - EXIT
+/bin/rmdir "$new"
+sudo -n /usr/sbin/diskutil apfs deleteVolume "$dev" >/dev/null
+echo moved`
+
 // preparePrivateVolume makes the lease's private volume on first use and
-// unlocks it on later connections, and returns where it is mounted. The
-// passphrase is saved before the volume is made, so a volume never exists
-// whose passphrase was lost.
+// unlocks it on later connections, and returns where the renter finds it.
+// The passphrase is saved before the volume is made, so a volume never
+// exists whose passphrase was lost.
 func preparePrivateVolume(ctx context.Context, dir, leaseID string, port int) (string, error) {
 	client, err := machineLogin(ctx, dir, port)
 	if err != nil {
@@ -306,67 +379,62 @@ func preparePrivateVolume(ctx context.Context, dir, leaseID string, port int) (s
 			return "", err
 		}
 	}
-	out, err := runOn(client, `/usr/sbin/diskutil apfs list -plist | /usr/bin/plutil -convert json -o - -`, "")
-	if err != nil {
-		return "", fmt.Errorf("could not list the machine's volumes: %v", err)
+	pass := a.PrivatePassphrase + "\n"
+	if err := moveOldVolume(client, pass); err != nil {
+		return "", err
 	}
-	var list apfsList
-	if err := json.Unmarshal([]byte(out), &list); err != nil {
-		return "", errors.New("could not read the machine's volume list")
+	if out, err := runOn(client, makeImage, pass); err != nil {
+		return "", fmt.Errorf("could not make the private volume: %v %s", err, lastLine(out))
 	}
-	device, locked := "", false
-	for _, c := range list.Containers {
-		for _, v := range c.Volumes {
-			if v.Name == privateVolume {
-				device, locked = v.DeviceIdentifier, v.Locked
-			}
-		}
+	if out, err := runOn(client, attachImage, pass); err != nil {
+		return "", fmt.Errorf("could not unlock the private volume: %v %s", err, lastLine(out))
 	}
-	mount := "/Volumes/" + privateVolume
-	// The passphrase travels on standard input, never on a command line.
-	switch {
-	case device == "":
-		ref, err := runOn(client, `/usr/sbin/diskutil info -plist / | /usr/bin/plutil -extract APFSContainerReference raw -`, "")
-		ref = strings.TrimSpace(ref)
-		if err != nil || !validDisk(ref) {
-			return "", fmt.Errorf("could not find the machine's disk: %v %s", err, ref)
-		}
-		if out, err := runOn(client, `IFS= read -r p && printf '%s\n' "$p" | sudo -n /usr/sbin/diskutil apfs addVolume `+ref+` APFS "`+privateVolume+`" -stdinpassphrase`, a.PrivatePassphrase+"\n"); err != nil {
-			return "", fmt.Errorf("could not make the private volume: %v %s", err, lastLine(out))
-		}
-	case locked:
-		if !validDisk(device) {
-			return "", fmt.Errorf("unexpected volume %q", device)
-		}
-		if out, err := runOn(client, `IFS= read -r p && printf '%s\n' "$p" | sudo -n /usr/sbin/diskutil apfs unlockVolume `+device+` -stdinpassphrase`, a.PrivatePassphrase+"\n"); err != nil {
-			return "", fmt.Errorf("could not unlock the private volume: %v %s", err, lastLine(out))
-		}
-	}
-	// Files on it belong to the machine account, and it shows up as
-	// ~/Private.
-	setup := `sudo -n /usr/sbin/diskutil enableOwnership "` + mount + `" >/dev/null 2>&1; ` +
-		`sudo -n /usr/sbin/chown ` + machineAccount + `:staff "` + mount + `" && ` +
-		`{ [ -e "$HOME/` + privateLink + `" ] || /bin/ln -s "` + mount + `" "$HOME/` + privateLink + `"; }`
-	if out, err := runOn(client, setup, ""); err != nil {
+	if out, err := runOn(client, linkPrivate, ""); err != nil {
 		return "", fmt.Errorf("could not set up the private volume: %v %s", err, lastLine(out))
 	}
-	// Best effort: a machine without it still works, as before.
-	runOn(client, noAutoMount, "")
 	return "~/" + privateLink, nil
 }
 
-// noAutoMount keeps macOS from mounting the private volume by itself at
-// startup. It would ask for the passphrase on the machine's screen, and a
-// node that serves the desktop logs the account in at startup, so the
-// question would greet the renter, who does not know the passphrase (only
-// Connect does) and might type something else there or, worse, tick
-// "Remember this password in my keychain": the account's login keychain is
-// no secret from the node's owner, since automatic login keeps the
-// account's password on the machine's disk. With the volume marked noauto
-// in /etc/fstab nothing asks; Connect unlocks it over SSH as before, and
-// unlocking mounts it all the same.
-const noAutoMount = `u=$(/usr/sbin/diskutil info -plist "/Volumes/` + privateVolume + `" | /usr/bin/plutil -extract VolumeUUID raw -) && [ -n "$u" ] && ` +
-	`{ /usr/bin/grep -qs "^UUID=$u " /etc/fstab || echo "UUID=$u none apfs rw,noauto" | sudo -n /usr/bin/tee -a /etc/fstab >/dev/null; }`
+// moveOldVolume moves a private volume made by Connect 0.1.13 or earlier
+// into the image (see privateVolume), unlocking it first if it is locked.
+// A machine without one is left alone.
+func moveOldVolume(client *ssh.Client, pass string) error {
+	out, err := runOn(client, `/usr/sbin/diskutil apfs list -plist | /usr/bin/plutil -convert json -o - -`, "")
+	if err != nil {
+		return fmt.Errorf("could not list the machine's volumes: %v", err)
+	}
+	var list apfsList
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		return errors.New("could not read the machine's volume list")
+	}
+	boot, err := runOn(client, `/usr/sbin/diskutil info -plist / | /usr/bin/plutil -extract APFSContainerReference raw -`, "")
+	boot = strings.TrimSpace(boot)
+	if err != nil || !validDisk(boot) {
+		return fmt.Errorf("could not find the machine's disk: %v %s", err, boot)
+	}
+	device, locked := list.oldVolume(boot)
+	if device == "" {
+		return nil
+	}
+	if !validDisk(device) {
+		return fmt.Errorf("unexpected volume %q", device)
+	}
+	if locked {
+		if out, err := runOn(client, `IFS= read -r p && printf '%s\n' "$p" | sudo -n /usr/sbin/diskutil apfs unlockVolume `+device+` -stdinpassphrase`, pass); err != nil {
+			return fmt.Errorf("could not unlock the private volume: %v %s", err, lastLine(out))
+		}
+	}
+	if out, err := runOn(client, makeImage, pass); err != nil {
+		return fmt.Errorf("could not make the private volume: %v %s", err, lastLine(out))
+	}
+	if out, err := runOn(client, "/bin/sh -c "+shellQuote(migratePrivate)+" migrate "+device, pass); err != nil || !strings.Contains(out, "moved") {
+		return fmt.Errorf("could not move the private volume into its disk image: %v %s", err, lastLine(out))
+	}
+	return nil
+}
+
+// shellQuote quotes s for a POSIX shell.
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // reopenPrivateVolume unlocks the private volume again if the machine has
 // lost it, which is what a restart does. again is false when the volume is
