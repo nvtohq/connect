@@ -583,7 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @MainActor private func updateIcon() {
         // The NVTO mark, with a dot while a connection is open.
-        statusItem.button?.image = MenuBarMark.image(badge: model.hasConnections ? .dot : .none)
+        statusItem.button?.image = MenuBarMark.image(style: .connect, badge: model.hasConnections ? .dot : .none)
     }
 
     @MainActor private func showSignIn(_ state: ConnectModel.SignInState) {
