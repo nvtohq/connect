@@ -298,6 +298,10 @@ final class ConnectModel: ObservableObject {
                                   ? "\n\nNVTO has ended the lease and refunded its rent in full" + (e.refund.map { " (\($0))" } ?? "") + " to your balance."
                                   : "\n\nNVTO has been told. An automatic refund applies only to a mismatch found in a new lease's first hour, at most twice in 30 days; this lease goes on."))
                 }
+            case "update_required":
+                // This release is older than the platform's minimum: update
+                // now rather than at the next check, six hours away.
+                self.updates.required()
             case "path":
                 if e.direct == true {
                     c.path = "direct" + (e.latencyMs.map { String(format: ", %.0f ms", $0) } ?? "")
@@ -393,6 +397,11 @@ final class Updates: NSObject, SPUUpdaterDelegate {
     }
 
     func check() { controller?.checkForUpdates(nil) }
+
+    /// The platform refused this release as too old (a security fix): look
+    /// for the update now. It installs once no connection is open, which a
+    /// refused one is not.
+    func required() { controller?.updater.checkForUpdatesInBackground() }
 
     func connectionsClosed() {
         resume?()

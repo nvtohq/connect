@@ -78,6 +78,11 @@ func loadSession(dir string) (session, error) {
 }
 
 // apiError is an error response from the platform.
+// clientOutdated is the platform's answer to a release older than its
+// minimum, which it raises for a security fix. The message says which
+// release is needed and where to get it.
+const clientOutdated = "client_outdated"
+
 type apiError struct {
 	Status  int
 	Code    string
@@ -102,6 +107,9 @@ func call(ctx context.Context, s session, method, path string, in, out any) erro
 	if s.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.Token)
 	}
+	// The platform can require a minimum release (for a security fix) and
+	// tells an older one so; see clientOutdated.
+	req.Header.Set("User-Agent", "nvto-connect/"+version)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
@@ -115,6 +123,10 @@ func call(ctx context.Context, s session, method, path string, in, out any) erro
 		json.Unmarshal(raw, &e)
 		if e.Error.Code == "" {
 			e.Error.Code, e.Error.Message = "http_error", fmt.Sprintf("HTTP %d", res.StatusCode)
+		}
+		if e.Error.Code == clientOutdated {
+			// The app updates at once on this; the command line says how.
+			emit("update_required", map[string]any{"message": e.Error.Message})
 		}
 		return &apiError{res.StatusCode, e.Error.Code, e.Error.Message}
 	}
