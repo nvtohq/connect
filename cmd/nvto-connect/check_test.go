@@ -68,6 +68,20 @@ func shellSSHServerIn(t *testing.T, home string) *ssh.Client {
 	hostSigner, _ := ssh.NewSignerFromKey(hostPriv)
 	cfg := &ssh.ServerConfig{NoClientAuth: true}
 	cfg.AddHostKey(hostSigner)
+	addr := serveShellSSH(t, home, cfg)
+	c, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{User: "renter", HostKeyCallback: ssh.InsecureIgnoreHostKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+// serveShellSSH serves cfg on a local port, running each command with sh
+// on this computer with home as the account's home, and returns the
+// address.
+func serveShellSSH(t *testing.T, home string, cfg *ssh.ServerConfig) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -115,12 +129,7 @@ func shellSSHServerIn(t *testing.T, home string) *ssh.Client {
 			}()
 		}
 	}()
-	c, err := ssh.Dial("tcp", ln.Addr().String(), &ssh.ClientConfig{User: "renter", HostKeyCallback: ssh.InsecureIgnoreHostKey()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { c.Close() })
-	return c
+	return ln.Addr().String()
 }
 
 func TestCheckMachineOverSSH(t *testing.T) {

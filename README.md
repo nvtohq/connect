@@ -47,6 +47,13 @@ own Screen Sharing, which asks for the account's name and password, and Connect 
 Keep Connect up to date: an older Connect gives a current node's remote desktop the wrong password, and changes the
 account's password, which stops the machine logging in by itself after a restart.
 
+The private folder, `~/Private` in the machine, is an encrypted disk image whose passphrase only your computer holds:
+it is locked whenever the machine stops, and while the machine runs its owner can reach it. On a Mac, Connect keeps
+that passphrase (and any password it set) in your login keychain; on Windows and Linux, in a file in its state
+directory that only you can read. Connect remembers each lease's machine by its SSH host key from the first
+connection and refuses a machine with another key. A machine's key changes only if its node rebuilt it; once that
+is confirmed, `nvto-connect open LEASE_ID -forget-host-key` trusts the new one.
+
 Before you order, the website can reserve a machine and have Connect test the connection to it:
 `nvto-connect test RESERVATION_ID` reaches the reserved machine the way a lease would, measures latency, jitter,
 download and upload for at most ten seconds, and prints the platform's rating (smooth, ok or may lag). The Mac app

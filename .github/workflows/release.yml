@@ -45,7 +45,9 @@ jobs:
 
       - name: Build
         env:
-          CGO_ENABLED: "0"
+          # macOS builds use cgo, for the login keychain (Security framework),
+          # built for the oldest macOS the app supports; the others need none.
+          MACOS_MIN: "13.0"
         run: |
           mkdir dist
           # The measuring program Connect copies into a rented machine.
@@ -57,7 +59,14 @@ jobs:
             exe=nvto-connect; [ "$os" = windows ] && exe=nvto-connect.exe
             dir=dist/nvto-connect
             rm -rf "$dir" && mkdir "$dir"
-            GOOS=$os GOARCH=$arch go build -tags guestbin -trimpath -ldflags "-s -w -X main.version=$TAG" -o "$dir/$exe" ./cmd/nvto-connect
+            if [ "$os" = darwin ]; then
+              CGO_ENABLED=1 CGO_CFLAGS="-O2 -mmacosx-version-min=$MACOS_MIN" CGO_LDFLAGS="-mmacosx-version-min=$MACOS_MIN" \
+                GOOS=$os GOARCH=$arch go build -tags guestbin -trimpath -ldflags "-s -w -X main.version=$TAG" -o "$dir/$exe" ./cmd/nvto-connect
+              # Without cgo the secrets would go to a file instead of the keychain.
+              go version -m "$dir/$exe" | grep -q 'CGO_ENABLED=1' || { echo "the $t build lacks cgo" >&2; exit 1; }
+            else
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -tags guestbin -trimpath -ldflags "-s -w -X main.version=$TAG" -o "$dir/$exe" ./cmd/nvto-connect
+            fi
             [ "$os" != darwin ] || scripts/sign-binary.sh "$dir/$exe"
             cp LICENSE README.md "$dir/"
             base="nvto-connect_${TAG}_${name}_${cpu}"

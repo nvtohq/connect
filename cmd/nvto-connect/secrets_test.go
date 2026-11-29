@@ -86,7 +86,7 @@ func TestMachineSecretsOver(t *testing.T) {
 		if s.DesktopPassword != "" || s.AccountPassword == "" || string(set) != s.AccountPassword {
 			t.Fatalf("got %+v, set %q", s, set)
 		}
-		if loadAccess(dir, "L2").DesktopPassword != s.AccountPassword {
+		if a, err := loadAccess(dir, "L2"); err != nil || a.DesktopPassword != s.AccountPassword {
 			t.Error("the password Connect chose was not kept")
 		}
 		// The next connection uses the kept password and sets nothing.
@@ -103,7 +103,7 @@ func TestMachineSecretsOver(t *testing.T) {
 	t.Run("account an older node made, desktop a newer one serves", func(t *testing.T) {
 		home, dir := t.TempDir(), t.TempDir()
 		write(t, home, desktopPasswordFile, "Ab3dEf7h\n")
-		saveAccess(dir, "L3", machineAccess{DesktopPassword: "kept-earlier"})
+		updateAccess(dir, "L3", func(a *machineAccess) { a.DesktopPassword = "kept-earlier" })
 		s, err := machineSecretsOver(shellSSHServerIn(t, home), dir, "L3")
 		if err != nil {
 			t.Fatal(err)

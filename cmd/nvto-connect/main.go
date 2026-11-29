@@ -181,7 +181,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  logout                               sign out")
 	fmt.Fprintln(os.Stderr, "  status [-json]                       whether this computer is signed in")
 	fmt.Fprintln(os.Stderr, "  leases [-json]                       list your leases")
-	fmt.Fprintln(os.Stderr, "  open LEASE_ID [-ssh-port N] [-vnc-port N] [-open-vnc]")
+	fmt.Fprintln(os.Stderr, "  open LEASE_ID [-ssh-port N] [-vnc-port N] [-open-vnc] [-forget-host-key]")
 	fmt.Fprintln(os.Stderr, "                                       bring a leased machine's SSH and remote desktop here")
 	fmt.Fprintln(os.Stderr, "  test RESERVATION_ID [-events]        test the connection to a reserved machine before ordering it")
 	fmt.Fprintln(os.Stderr, "  version                              print the version")
@@ -313,6 +313,7 @@ func cmdOpen(args []string) error {
 	fs.BoolVar(&eventsOn, "events", false, "write progress as JSON lines on standard output, for the app")
 	noCheck := fs.Bool("no-check", false, "do not check the machine against what was ordered")
 	noSSHConfig := fs.Bool("no-ssh-config", false, "do not name the machine in ~/.ssh/config while connected")
+	forgetHostKey := fs.Bool("forget-host-key", false, "forget the machine's SSH host key kept for this lease and trust the one it shows now (only after its node rebuilt the machine)")
 	// Accept the lease ID before or after the flags.
 	var leaseID string
 	if len(args) > 0 && len(args[0]) > 0 && args[0][0] != '-' {
@@ -328,6 +329,21 @@ func cmdOpen(args []string) error {
 	s, err := loadSession(*dir)
 	if err != nil {
 		return err
+	}
+	// Leases that ended more than 30 days ago are forgotten here, their
+	// secrets with them (purgeEnded); off the way of connecting.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if n := purgeEnded(ctx, s, *dir, time.Now()); n > 0 {
+			log.Printf("forgot %d lease(s) that ended more than 30 days ago", n)
+		}
+	}()
+	if *forgetHostKey {
+		if err := updateAccessFile(*dir, leaseID, func(a *machineAccess) { a.HostKey = "" }); err != nil {
+			return err
+		}
+		log.Printf("forgot the machine's host key; the key it shows next is trusted")
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -463,7 +479,7 @@ func cmdOpen(args []string) error {
 			// A name in ~/.ssh for terminals and editors (VS Code, Cursor,
 			// JetBrains Gateway). Best effort: without it, the port works.
 			if !*noSSHConfig {
-				if host, err := writeSSHHost(*dir, leaseID, *sshPort); err == nil {
+				if host, err := writeSSHHost(*dir, leaseID, *sshPort, readAccessFile(*dir, leaseID).HostKey); err == nil {
 					ready["ssh_host"] = host
 					defer removeSSHHost(leaseID)
 				} else {
@@ -508,11 +524,13 @@ func cmdOpen(args []string) error {
 				log.Printf("                   user %s, password %s", machineAccount, shown(secrets.AccountPassword))
 			}
 			if privateErr == nil {
-				log.Printf("  private folder:  %s, an encrypted volume only this computer can unlock; it is locked whenever the machine stops", private)
+				log.Printf("  private folder:  %s, an encrypted disk image whose passphrase only this computer holds; locked whenever the machine stops (while it runs, its owner can reach it)", private)
 			} else {
 				log.Printf("  private folder:  not available (%v)", privateErr)
 			}
 			log.Printf("  The machine is yours for this lease, with sudo, and is erased when the lease ends.")
+		case errors.Is(err, errHostKeyChanged):
+			log.Printf("  refused: %v", err)
 		case errors.Is(err, errNoMachine):
 			log.Printf("  This node did not accept the key: it has not given the lease a machine of its own.")
 			log.Printf("  ssh:             ssh -p %d <user>@127.0.0.1", *sshPort)

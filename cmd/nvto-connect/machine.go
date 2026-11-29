@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -8,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,39 +19,6 @@ import (
 // lease. A node that forwards to an existing system instead has whatever
 // accounts its owner made, and Connect cannot know them.
 const machineAccount = "renter"
-
-// A lease's machine as this computer knows it.
-type machineAccess struct {
-	// DesktopPassword is the account's password on a machine whose node
-	// does not make one (see machineSecrets): there the guest's own Screen
-	// Sharing is the remote desktop and asks for it. Connect chose it and
-	// set it in the machine; it is kept here and nowhere else. (The JSON
-	// name is older than nodes that serve the desktop themselves.)
-	DesktopPassword string `json:"desktop_password"`
-	// PrivatePassphrase locks the machine's encrypted private volume. Like
-	// the password, Connect chose it and it is kept here and nowhere else.
-	PrivatePassphrase string `json:"private_passphrase,omitempty"`
-	// CheckedAt is when this computer last checked the machine.
-	CheckedAt time.Time `json:"checked_at,omitempty"`
-}
-
-func loadAccess(dir, leaseID string) machineAccess {
-	var a machineAccess
-	if b, err := os.ReadFile(accessPath(dir, leaseID)); err == nil {
-		json.Unmarshal(b, &a)
-	}
-	return a
-}
-
-func saveAccess(dir, leaseID string, a machineAccess) error {
-	b, _ := json.Marshal(a)
-	if err := os.MkdirAll(filepath.Dir(accessPath(dir, leaseID)), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(accessPath(dir, leaseID), b, 0o600)
-}
-
-func accessPath(dir, leaseID string) string { return filepath.Join(dir, "leases", leaseID+".json") }
 
 // newPassword is a password a person can read aloud and type: twenty
 // characters without the ones that are easy to confuse.
@@ -75,10 +42,14 @@ func newPassword() (string, error) {
 // machineLogin opens an SSH session to the lease's machine through the
 // local port, as the machine account with this computer's key.
 //
-// The host key is not checked: every lease gets a newly made machine, so
-// there is no earlier key to compare with, and the connection already runs
-// inside the overlay to a gate that admitted this lease's token.
-func machineLogin(ctx context.Context, dir string, port int) (*ssh.Client, error) {
+// The machine's host key is trusted on first use: every lease gets a newly
+// made machine, so there is no earlier key to compare with the first time.
+// The key it shows then (once this computer's key has been let in) is kept
+// with the lease, and from then on a machine with any other key is refused
+// (errHostKeyChanged). The connection runs inside the overlay to a gate
+// that admitted this lease's token in any case; the pin makes sure the
+// passphrase and passwords go to the same machine each time.
+func machineLogin(ctx context.Context, dir, leaseID string, port int) (*ssh.Client, error) {
 	pem, err := os.ReadFile(sshKeyPath(dir))
 	if err != nil {
 		return nil, err
@@ -87,25 +58,100 @@ func machineLogin(ctx context.Context, dir string, port int) (*ssh.Client, error
 	if err != nil {
 		return nil, err
 	}
+	var pinned ssh.PublicKey
+	if line := readAccessFile(dir, leaseID).HostKey; line != "" {
+		if pinned, _, _, _, err = ssh.ParseAuthorizedKey([]byte(line)); err != nil {
+			return nil, &hostKeyChangedError{lease: leaseID, unreadable: true}
+		}
+	}
+	var seen ssh.PublicKey
+	changed := false
+	config := &ssh.ClientConfig{
+		User: machineAccount,
+		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			if pinned != nil && !bytes.Equal(key.Marshal(), pinned.Marshal()) {
+				changed = true
+				return &hostKeyChangedError{lease: leaseID}
+			}
+			seen = key
+			return nil
+		},
+		Timeout: 8 * time.Second,
+	}
+	if pinned != nil {
+		// Ask for the kind of key that was kept: a machine with several
+		// would otherwise be free to show another of its keys.
+		config.HostKeyAlgorithms = hostKeyAlgorithms(pinned)
+	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	conn, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
 	conn.SetDeadline(time.Now().Add(20 * time.Second))
-	c, chans, reqs, err := ssh.NewClientConn(conn, addr, &ssh.ClientConfig{
-		User:            machineAccount,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         8 * time.Second,
-	})
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
 	if err != nil {
 		conn.Close()
+		if changed {
+			return nil, &hostKeyChangedError{lease: leaseID}
+		}
 		return nil, err
 	}
 	conn.SetDeadline(time.Time{})
-	return ssh.NewClient(c, chans, reqs), nil
+	client := ssh.NewClient(c, chans, reqs)
+	if pinned == nil {
+		// The first login that got in: keep the key it saw, unless another
+		// connection kept one meanwhile, which must then be the same.
+		line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(seen)))
+		other := false
+		err := updateAccessFile(dir, leaseID, func(a *machineAccess) {
+			if a.HostKey == "" {
+				a.HostKey = line
+			} else if a.HostKey != line {
+				other = true
+			}
+		})
+		if err != nil || other {
+			client.Close()
+			if other {
+				return nil, &hostKeyChangedError{lease: leaseID}
+			}
+			return nil, fmt.Errorf("could not keep the machine's host key: %v", err)
+		}
+	}
+	return client, nil
 }
+
+// hostKeyAlgorithms are the algorithms that show a key of k's kind.
+func hostKeyAlgorithms(k ssh.PublicKey) []string {
+	if k.Type() == ssh.KeyAlgoRSA {
+		return []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA}
+	}
+	return []string{k.Type()}
+}
+
+// errHostKeyChanged is what a machine whose host key is not the one kept
+// for its lease is refused with (see hostKeyChangedError).
+var errHostKeyChanged = errors.New("the machine's host key has changed")
+
+type hostKeyChangedError struct {
+	lease      string
+	unreadable bool
+}
+
+func (e *hostKeyChangedError) Error() string {
+	what := "the machine's SSH host key is not the one this computer saw when it first connected to this lease"
+	if e.unreadable {
+		what = "the SSH host key this computer kept for this lease cannot be read"
+	}
+	return what + ". A lease's machine keeps its key unless its node rebuilt the machine " +
+		"(which also erases it); otherwise something else may be answering. Connect has sent it nothing. " +
+		"If the node's owner or NVTO support confirms that the machine was rebuilt, connect again with: " +
+		"nvto-connect open " + e.lease + " -forget-host-key"
+}
+
+func (e *hostKeyChangedError) Is(target error) bool { return target == errHostKeyChanged }
 
 // What the renter needs to use a lease's machine.
 type machineSecrets struct {
@@ -190,10 +236,13 @@ func prepareMachine(ctx context.Context, dir, leaseID string, port int, wait tim
 	deadline := time.Now().Add(wait)
 	var client *ssh.Client
 	for {
-		c, err := machineLogin(ctx, dir, port)
+		c, err := machineLogin(ctx, dir, leaseID, port)
 		if err == nil {
 			client = c
 			break
+		}
+		if errors.Is(err, errHostKeyChanged) {
+			return machineSecrets{}, err
 		}
 		if ctx.Err() != nil {
 			return machineSecrets{}, ctx.Err()
@@ -229,7 +278,10 @@ func machineSecretsOver(client *ssh.Client, dir, leaseID string) (machineSecrets
 	if secrets.AccountPassword != "" {
 		return secrets, nil
 	}
-	access := loadAccess(dir, leaseID)
+	access, err := loadAccess(dir, leaseID)
+	if err != nil {
+		return secrets, err
+	}
 	if access.DesktopPassword != "" {
 		secrets.AccountPassword = access.DesktopPassword
 		return secrets, nil
@@ -242,9 +294,8 @@ func machineSecretsOver(client *ssh.Client, dir, leaseID string) (machineSecrets
 	if out, err := runOn(client, setAccountPassword, password+"\n"); err != nil {
 		return secrets, fmt.Errorf("could not set the machine's password: %v %s", err, strings.TrimSpace(out))
 	}
-	access.DesktopPassword = password
 	secrets.AccountPassword = password
-	return secrets, saveAccess(dir, leaseID, access)
+	return secrets, updateAccess(dir, leaseID, func(a *machineAccess) { a.DesktopPassword = password })
 }
 
 var errNoMachine = errors.New("the machine did not accept this computer's key")
@@ -252,9 +303,9 @@ var errNoMachine = errors.New("the machine did not accept this computer's key")
 // privateVolume is the name of the encrypted volume Connect makes in a
 // lease's machine for the renter's files and keys, mounted at
 // /Volumes/NVTO Private and shown as ~/Private. Its passphrase exists only
-// on the renter's computer: whenever the machine is not running (the node
-// went offline and was shut down, was restarted, or its disk was copied)
-// the volume is locked and its contents are unreadable, the owner's
+// on the renter's computer (in the login keychain, on a Mac): whenever the
+// machine is not running (the node went offline and was shut down, was
+// restarted, or its disk was copied) the volume is locked and its contents are unreadable, the owner's
 // included. While the machine runs, the volume stays unlocked; an owner set
 // on it could reach it then, which the security page says plainly.
 //
@@ -363,19 +414,24 @@ echo moved`
 // The passphrase is saved before the volume is made, so a volume never
 // exists whose passphrase was lost.
 func preparePrivateVolume(ctx context.Context, dir, leaseID string, port int) (string, error) {
-	client, err := machineLogin(ctx, dir, port)
+	client, err := machineLogin(ctx, dir, leaseID, port)
 	if err != nil {
 		return "", err
 	}
 	defer client.Close()
-	a := loadAccess(dir, leaseID)
+	// A passphrase that cannot be read (the keychain is locked, or access
+	// was refused) is not replaced: the image may already be locked with it.
+	a, err := loadAccess(dir, leaseID)
+	if err != nil {
+		return "", err
+	}
 	if a.PrivatePassphrase == "" {
 		p, err := newPassword()
 		if err != nil {
 			return "", err
 		}
 		a.PrivatePassphrase = p
-		if err := saveAccess(dir, leaseID, a); err != nil {
+		if err := updateAccess(dir, leaseID, func(a *machineAccess) { a.PrivatePassphrase = p }); err != nil {
 			return "", err
 		}
 	}
@@ -441,7 +497,7 @@ func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''
 // in place or the machine cannot be reached just now, which is not worth a
 // word: a paused machine answers nothing, and comes back as it was.
 func reopenPrivateVolume(ctx context.Context, dir, leaseID string, port int) (again bool, err error) {
-	client, err := machineLogin(ctx, dir, port)
+	client, err := machineLogin(ctx, dir, leaseID, port)
 	if err != nil {
 		return false, nil
 	}
