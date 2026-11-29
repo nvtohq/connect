@@ -42,8 +42,10 @@ func sshQuote(s string) string {
 }
 
 // writeSSHHost writes the lease's host entry and makes sure ~/.ssh/config
-// includes the entries. It returns the host name.
-func writeSSHHost(stateDir, leaseID string, port int) (string, error) {
+// includes the entries. It returns the host name. hostKey is the machine's
+// host key as Connect keeps it (see machineLogin): with it, ssh and the
+// editors trust that key only; without it, the first key they see.
+func writeSSHHost(stateDir, leaseID string, port int, hostKey string) (string, error) {
 	dir, err := sshConfigDir()
 	if err != nil {
 		return "", err
@@ -53,6 +55,14 @@ func writeSSHHost(stateDir, leaseID string, port int) (string, error) {
 	}
 	host := sshHost(leaseID)
 	known := filepath.Join(dir, "known_hosts-"+strings.TrimPrefix(host, "nvto-"))
+	checking := "StrictHostKeyChecking accept-new"
+	if hostKey != "" {
+		// Under an alias, so the entry holds whatever the local port is.
+		if err := os.WriteFile(known, []byte(host+" "+hostKey+"\n"), 0o600); err != nil {
+			return "", err
+		}
+		checking = "HostKeyAlias " + host + "\n  StrictHostKeyChecking yes"
+	}
 	entry := fmt.Sprintf(`# Written by NVTO Connect for lease %s while it is connected;
 # removed when Connect disconnects.
 Host %s
@@ -61,12 +71,12 @@ Host %s
   User %s
   IdentityFile %s
   IdentitiesOnly yes
-  StrictHostKeyChecking accept-new
+  %s
   UserKnownHostsFile %s
   ServerAliveInterval 30
   ServerAliveCountMax 4
   Compression yes
-`, leaseID, host, port, machineAccount, sshQuote(sshKeyPath(stateDir)), sshQuote(known))
+`, leaseID, host, port, machineAccount, sshQuote(sshKeyPath(stateDir)), checking, sshQuote(known))
 	if err := os.WriteFile(filepath.Join(dir, strings.TrimPrefix(host, "nvto-")+".conf"), []byte(entry), 0o600); err != nil {
 		return "", err
 	}

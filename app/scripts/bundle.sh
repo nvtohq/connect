@@ -27,9 +27,13 @@ cp -R "$APP_DIR/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64
 cp "$BIN/NVTOConnect" "$BUNDLE/Contents/MacOS/NVTOConnect"
 TMP=$(mktemp -d)
 "$REPO/scripts/build-guest.sh"
+# With cgo, for the login keychain (Security framework), for the macOS the
+# app supports at the oldest (Package.swift).
 for arch in arm64 amd64; do
-  (cd "$REPO" && CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -tags guestbin -trimpath -ldflags "-s -w -X main.version=$VERSION" \
+  (cd "$REPO" && CGO_ENABLED=1 CGO_CFLAGS="-O2 -mmacosx-version-min=13.0" CGO_LDFLAGS="-mmacosx-version-min=13.0" \
+    GOOS=darwin GOARCH=$arch go build -tags guestbin -trimpath -ldflags "-s -w -X main.version=$VERSION" \
     -o "$TMP/nvto-connect-$arch" ./cmd/nvto-connect)
+  go version -m "$TMP/nvto-connect-$arch" | grep -q 'CGO_ENABLED=1' || { echo "nvto-connect for $arch was built without cgo" >&2; exit 1; }
 done
 lipo -create -output "$BUNDLE/Contents/Helpers/nvto-connect" "$TMP/nvto-connect-arm64" "$TMP/nvto-connect-amd64"
 rm -rf "$TMP"

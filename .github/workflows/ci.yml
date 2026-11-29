@@ -20,7 +20,24 @@ jobs:
       - run: go vet ./...
       - run: go test -count=1 ./...
       # Connect must keep building for every system renters use.
+      # (On Linux, the macOS builds go without cgo, and so without the
+      # keychain; the macos job builds them as released.)
       - run: |
           for t in windows/amd64 windows/arm64 linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
             GOOS=${t%/*} GOARCH=${t#*/} go build -o /dev/null ./cmd/nvto-connect
+          done
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The keychain code is cgo, compiled only on a Mac.
+      - run: CGO_ENABLED=1 go vet ./cmd/nvto-connect
+      - run: CGO_ENABLED=1 go test -count=1 ./cmd/nvto-connect
+      - run: |
+          for arch in arm64 amd64; do
+            CGO_ENABLED=1 GOOS=darwin GOARCH=$arch go build -o /dev/null ./cmd/nvto-connect
           done

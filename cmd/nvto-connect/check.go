@@ -180,11 +180,10 @@ func round2(v float64) float64 { return float64(int64(v*100+0.5)) / 100 }
 // checkLease checks the lease's machine if this computer has not done so
 // recently, reports to the platform, and returns its verdict.
 func checkLease(ctx context.Context, s session, dir, leaseID string, port int) {
-	a := loadAccess(dir, leaseID)
-	if time.Since(a.CheckedAt) < checkEvery {
+	if time.Since(readAccessFile(dir, leaseID).CheckedAt) < checkEvery {
 		return
 	}
-	c, err := machineLogin(ctx, dir, port)
+	c, err := machineLogin(ctx, dir, leaseID, port)
 	if err != nil {
 		return
 	}
@@ -210,9 +209,7 @@ func checkLease(ctx context.Context, s session, dir, leaseID string, port int) {
 		}
 		return
 	}
-	a = loadAccess(dir, leaseID)
-	a.CheckedAt = time.Now()
-	saveAccess(dir, leaseID, a)
+	updateAccessFile(dir, leaseID, func(a *machineAccess) { a.CheckedAt = time.Now() })
 	emit("check", map[string]any{"verdict": res.Verdict, "problems": res.Problems, "refunded": res.Refunded, "refund": res.Refund,
 		"cpu": rep.CPU, "cores": rep.Cores, "memory_bytes": rep.MemoryBytes, "disk_bytes": rep.DiskBytes, "tunnel_mbps": rep.TunnelMbps})
 	if res.Verdict == "ok" {

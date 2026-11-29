@@ -278,8 +278,8 @@ final class ConnectModel: ObservableObject {
                     UserDefaults.standard.set(true, forKey: "shownOwnerNotice")
                     self.alert("This Mac belongs to someone else",
                                "It sits in its owner's home or office, and the owner can reach the hardware. "
-                               + "Keep files and keys that matter in ~/Private: an encrypted folder only this computer can unlock, "
-                               + "locked whenever the machine stops. Not in the machine's keychain: the machine logs you in by itself, "
+                               + "Keep files and keys that matter in ~/Private: an encrypted disk image whose passphrase only this computer holds, "
+                               + "locked whenever the machine stops (while it runs, its owner can reach it). Not in the machine's keychain: the machine logs you in by itself, "
                                + "so its owner could open that. Use short-lived, limited credentials, and keep your own "
                                + "backups: if the node goes offline, what is on it may be out of reach until it returns.")
                 }
@@ -711,7 +711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     })
                 }
                 if let account = r.account { sub.addItem(disabled("Account: \(account)")) }
-                // The encrypted folder only this computer can unlock.
+                // The encrypted disk image whose passphrase only this computer holds.
                 if let folder = r.privateFolder { sub.addItem(disabled("Private folder: \(folder) (encrypted)")) }
                 else if r.privateNote != nil { sub.addItem(disabled("Private folder: not available")) }
                 if r.desktopPassword != nil {
