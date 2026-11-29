@@ -330,6 +330,15 @@ func cmdOpen(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Leases that ended more than 30 days ago are forgotten here, their
+	// secrets with them (purgeEnded); off the way of connecting.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if n := purgeEnded(ctx, s, *dir, time.Now()); n > 0 {
+			log.Printf("forgot %d lease(s) that ended more than 30 days ago", n)
+		}
+	}()
 	if *forgetHostKey {
 		if err := updateAccessFile(*dir, leaseID, func(a *machineAccess) { a.HostKey = "" }); err != nil {
 			return err
