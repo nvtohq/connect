@@ -67,7 +67,7 @@ Every command and flag is described in the [Connect reference](https://nvto.com/
 Connect joins an encrypted WireGuard-based overlay network for the length of the session. It reaches the machine
 directly where the two networks allow it and through an encrypted relay where they do not. The machine admits a
 connection only if it presents a lease token signed by the platform; Connect fetches a fresh token for each
-connection, tokens last 10 minutes, and access ends when the lease does.
+connection, tokens last 30 minutes, and access ends when the lease does.
 
 `login` signs in through your browser: it prints a short code and opens app.nvto.com, where you check the
 code and approve it. Connect never sees your password, so a counterfeit copy has none to take. Approve only a code
