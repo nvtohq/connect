@@ -276,23 +276,75 @@ func cmdLeases(args []string) error {
 	return nil
 }
 
-// tokens hands out a valid lease token, fetching a new one from the platform
-// shortly before the cached one expires.
+// Lease tokens are refreshed this long before they expire, in the
+// background while the current one is still handed out.
+const tokenRefreshAhead = 5 * time.Minute
+
+// A token with less than this left is not handed out: the gate handshake
+// must finish before it expires.
+const tokenMinLeft = 30 * time.Second
+
+// tokens hands out a valid lease token. Close to its expiry it fetches the
+// next one in the background, so a slow or briefly unreachable platform
+// does not hold up new connections while the current token still works.
 type tokens struct {
 	s     session
 	lease string
 
-	mu      sync.Mutex
-	token   string
-	expires time.Time
+	fetchMu sync.Mutex // one blocking fetch at a time
+
+	mu         sync.Mutex
+	token      string
+	expires    time.Time
+	refreshing bool
 }
 
 func (t *tokens) get(ctx context.Context) (string, error) {
+	if tok, ok := t.current(); ok {
+		return tok, nil
+	}
+	t.fetchMu.Lock()
+	defer t.fetchMu.Unlock()
+	// Another caller may have fetched one while this one waited.
+	if tok, ok := t.current(); ok {
+		return tok, nil
+	}
+	return t.fetch(ctx)
+}
+
+// current returns the cached token if it is still usable, and starts a
+// background refresh when it is close to expiry.
+func (t *tokens) current() (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.token != "" && time.Until(t.expires) > time.Minute {
-		return t.token, nil
+	left := time.Until(t.expires)
+	if t.token == "" || left <= tokenMinLeft {
+		return "", false
 	}
+	if left < tokenRefreshAhead && !t.refreshing {
+		t.refreshing = true
+		go t.refresh()
+	}
+	return t.token, true
+}
+
+func (t *tokens) refresh() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := t.fetch(ctx)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.refreshing = false
+	var ae *apiError
+	if errors.As(err, &ae) && ae.Code == "lease_not_active" {
+		// The platform says the lease is over: stop handing out the
+		// old token, so the next connection hears it too.
+		t.token = ""
+	}
+	// Any other failure keeps the current token; the next get tries again.
+}
+
+func (t *tokens) fetch(ctx context.Context) (string, error) {
 	var res struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
@@ -300,8 +352,10 @@ func (t *tokens) get(ctx context.Context) (string, error) {
 	if err := call(ctx, t.s, "POST", "/v1/leases/"+t.lease+"/connect-token", nil, &res); err != nil {
 		return "", err
 	}
+	t.mu.Lock()
 	t.token, t.expires = res.Token, res.ExpiresAt
-	return t.token, nil
+	t.mu.Unlock()
+	return res.Token, nil
 }
 
 func cmdOpen(args []string) error {
@@ -614,8 +668,21 @@ func shown(password string) string {
 }
 
 // leaseEnded asks the platform whether the lease is over. known is false
-// when the platform could not be asked or does not list the lease.
+// when the platform could not be asked or does not know the lease.
 func leaseEnded(ctx context.Context, s session, leaseID string) (ended, known bool) {
+	var one struct {
+		Status string `json:"status"`
+	}
+	err := call(ctx, s, "GET", "/v1/leases/"+leaseID, nil, &one)
+	if err == nil {
+		return one.Status == "ended", one.Status != ""
+	}
+	// A platform from before GET /v1/leases/{id} answers 404 for the path
+	// itself; ask the list as before.
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.Status != http.StatusNotFound {
+		return false, false
+	}
 	var res struct {
 		Leases []struct {
 			ID     string `json:"id"`
@@ -633,7 +700,6 @@ func leaseEnded(ctx context.Context, s session, leaseID string) (ended, known bo
 	return false, false
 }
 
-// cmdLogout ends the session on the platform and forgets it here.
 func cmdLogout(args []string) error {
 	fs := flag.NewFlagSet("logout", flag.ExitOnError)
 	dir := fs.String("dir", defaultDir(), "state directory")
