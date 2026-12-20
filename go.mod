@@ -3,7 +3,7 @@ module github.com/nvtohq/connect
 go 1.27.4
 
 require (
-	github.com/nvtohq/node v0.1.19
+	github.com/nvtohq/node v0.1.45-0.20261220192350-deecac96dbef
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sys v0.50.0
 )
