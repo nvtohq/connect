@@ -7,12 +7,12 @@
   <channel>
     <title>NVTO Connect</title>
     <item>
-      <title>0.1.17</title>
-      <pubDate>Sun, 29 Nov 2026 07:51:19 +0000</pubDate>
-      <sparkle:version>65</sparkle:version>
-      <sparkle:shortVersionString>0.1.17</sparkle:shortVersionString>
+      <title>0.1.18</title>
+      <pubDate>Sun, 20 Dec 2026 20:33:18 +0000</pubDate>
+      <sparkle:version>70</sparkle:version>
+      <sparkle:shortVersionString>0.1.18</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/nvtohq/connect/releases/download/v0.1.17/NVTO-Connect-v0.1.17.dmg" type="application/octet-stream" sparkle:edSignature="ck1AObiKMvri71wVSzzM5b4nbsQeKFmBNwesJTpF7AUsK4KpRY4inDU0rHWtsgV2w29ko11ZrNf3EIpSeIVODw==" length="24765739" />
+      <enclosure url="https://github.com/nvtohq/connect/releases/download/v0.1.18/NVTO-Connect-v0.1.18.dmg" type="application/octet-stream" sparkle:edSignature="/t7kCSJw66oLLklt/VCUbUonvRTgtHnrrDdtSnAv9HJN3Nr9D867beQWQv4ayim59eImfQAz7FByDKZ3f3DUDg==" length="24769938" />
     </item>
   </channel>
 </rss>
